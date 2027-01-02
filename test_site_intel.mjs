@@ -99,7 +99,10 @@ function makeMockFetch() {
       return new Response(SAMPLE_ATOM, { status: 200, headers: { "Content-Type": "application/atom+xml" } });
     }
     if (u === "https://acme.example/robots.txt") {
-      return new Response("User-agent: *\nSitemap: https://acme.example/sitemap_index.xml\n", { status: 200 });
+      return new Response("User-agent: *\nAllow: /\nSitemap: https://acme.example/sitemap_index.xml\n", { status: 200 });
+    }
+    if (u === "https://acme.example/llms.txt") {
+      return new Response("# Acme AI\n> Official docs\n", { status: 200 });
     }
     if (u === "https://acme.example/sitemap_index.xml") {
       return new Response(SAMPLE_SITEMAP_INDEX, { status: 200, headers: { "Content-Type": "application/xml" } });
@@ -147,6 +150,7 @@ async function runTests() {
 
   // 4. Bare URLs return 402 + valid PAYMENT-REQUIRED header
   for (const [ep, amt] of [
+    ["/v1/web/aeo-quick-check", "3000"],
     ["/v1/web/feed-digest", "10000"],
     ["/v1/web/sitemap-map", "12000"],
     ["/v1/web/schema-extract", "15000"],
@@ -222,6 +226,22 @@ async function runTests() {
   assert.equal(schOut.result.tables_count, 1);
   assert.equal(schOut.result.tables[0].row_count, 3);
 
+  // 8b. Paid aeo-quick-check ($0.003 high-velocity micro-tier)
+  const rAeo = await handleRequest(
+    new Request(`${base}/v1/web/aeo-quick-check?url=https://acme.example/docs`, {
+      headers: { "PAYMENT-SIGNATURE": sig },
+    }),
+    {},
+    mockFetch
+  );
+  assert.equal(rAeo.status, 200);
+  const aeoOut = await rAeo.json();
+  assert.equal(aeoOut.paid, true);
+  assert.equal(aeoOut.result.aeo_score, 100);
+  assert.equal(aeoOut.result.grade, "A");
+  assert.equal(aeoOut.result.llms_txt_present, true);
+  assert.deepEqual(aeoOut.result.blocked_ai_bots, []);
+
   // 9. MCP tools/list & paid tools/call (402 -> 200)
   const rList = await handleRequest(
     new Request(`${base}/mcp`, {
@@ -233,7 +253,7 @@ async function runTests() {
     mockFetch
   );
   const listJson = await rList.json();
-  assert.equal(listJson.result.tools.length, 4);
+  assert.equal(listJson.result.tools.length, 5);
 
   const rMcp402 = await handleRequest(
     new Request(`${base}/mcp`, {
@@ -263,7 +283,7 @@ async function runTests() {
   );
   assert.equal(rFail.status, 200);
 
-  console.log("x402-site-intel ALL 10 TESTS PASSED");
+  console.log("x402-site-intel v0.1.1 ALL 11 TESTS PASSED");
 }
 
 runTests().catch((err) => {
