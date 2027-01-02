@@ -19,7 +19,7 @@ export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const BASE_NETWORK = "eip155:8453";
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
 export const FALLBACK_FACILITATOR = "https://facilitator.ultravioletadao.xyz";
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 export const ERC8004_AGENT_ID = 1241949;
 const SERVER_DESCRIPTION =
   "Sitemap mapper, JSON-LD/Schema.org GEO extractor & RSS/Atom feed digest (Remote MCP + x402).";
@@ -117,6 +117,29 @@ export const BAZAAR_META = {
       },
     },
   },
+  aeoQuickCheck: {
+    priceAtomic: "3000", // $0.003 USDC
+    priceUsd: "0.003",
+    title: "Ultra-Fast AEO (Answer Engine Optimization) & AI-Crawler Check",
+    description:
+      "Single-roundtrip parallel check of robots.txt rules for 8 major AI search crawlers (GPTBot, OAI-SearchBot, ChatGPT-User, ClaudeBot, PerplexityBot, Google-Extended, CCBot, Applebot-Extended), /llms.txt presence, canonical URL, and Schema.org JSON-LD signals, returning a 0-100 AEO visibility score ($0.003 Base USDC). Use this for high-velocity AI search visibility screening.",
+    input: { type: "http", method: "GET", queryParams: { url: "https://modelcontextprotocol.io" } },
+    requiredParams: ["url"],
+    paramDocs: {
+      url: { type: "string", description: "Public HTTPS website URL to screen for AI Answer Engine Optimization visibility" },
+    },
+    outputExample: {
+      paid: true,
+      result: {
+        origin: "https://example.com",
+        aeo_score: 88,
+        grade: "A",
+        llms_txt_present: true,
+        blocked_ai_bots: [],
+        schema_types: ["Organization", "WebSite"],
+      },
+    },
+  },
 };
 
 const MCP_TOOLS = [
@@ -164,6 +187,16 @@ const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: { url: { type: "string", description: "Public HTTPS page URL to extract Schema.org JSON-LD, tables & GEO score" } },
+      required: ["url"],
+    },
+  },
+  {
+    name: "check_aeo_visibility",
+    description: `PAID ($${BAZAAR_META.aeoQuickCheck.priceUsd} Base USDC via x402 v2): ${BAZAAR_META.aeoQuickCheck.description}`,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    inputSchema: {
+      type: "object",
+      properties: { url: { type: "string", description: "Public HTTPS site URL to check AI search & crawler visibility" } },
       required: ["url"],
     },
   },
@@ -897,6 +930,125 @@ export async function runSchemaExtract(rawUrl, fetchFn, opts = {}) {
   };
 }
 
+const AEO_AI_BOTS = [
+  "GPTBot",
+  "OAI-SearchBot",
+  "ChatGPT-User",
+  "ClaudeBot",
+  "PerplexityBot",
+  "Google-Extended",
+  "CCBot",
+  "Applebot-Extended",
+];
+
+export function parseAiCrawlerRules(robotsText) {
+  const status = {};
+  for (const bot of AEO_AI_BOTS) status[bot] = "ALLOWED_DEFAULT";
+  const blocks = new Map();
+  let currentAgents = [];
+  for (const rawLine of String(robotsText || "").split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) {
+      currentAgents = [];
+      continue;
+    }
+    const idx = line.indexOf(":");
+    if (idx < 0) continue;
+    const key = line.slice(0, idx).trim().toLowerCase();
+    const val = line.slice(idx + 1).trim();
+    if (key === "user-agent") {
+      currentAgents.push(val.toLowerCase());
+    } else if ((key === "disallow" || key === "allow") && currentAgents.length > 0) {
+      for (const ag of currentAgents) {
+        const list = blocks.get(ag) || [];
+        list.push({ directive: key, path: val });
+        blocks.set(ag, list);
+      }
+    }
+  }
+  const starRules = blocks.get("*") || [];
+  const starBlocksRoot = starRules.some((r) => r.directive === "disallow" && r.path === "/");
+  for (const bot of AEO_AI_BOTS) {
+    const rules = blocks.get(bot.toLowerCase());
+    if (rules && rules.length > 0) {
+      const disRoot = rules.some((r) => r.directive === "disallow" && r.path === "/");
+      const allowRoot = rules.some((r) => r.directive === "allow" && r.path === "/");
+      status[bot] = disRoot && !allowRoot ? "DISALLOWED" : "ALLOWED";
+    } else if (starBlocksRoot) {
+      status[bot] = "DISALLOWED_BY_WILDCARD";
+    }
+  }
+  return status;
+}
+
+export async function runAeoQuickCheck(rawUrl, fetchFn, opts = {}) {
+  const start = Date.now();
+  const check = isSafePublicHttpsUrl(rawUrl, opts);
+  if (!check.ok) throw new Error(check.reason);
+  const origin = check.url.origin;
+
+  const tryFetch = async (u) => {
+    try {
+      return await safeFetchText(u, fetchFn, opts);
+    } catch {
+      return null;
+    }
+  };
+
+  const [robotsRes, llmsRes, pageRes] = await Promise.all([
+    tryFetch(`${origin}/robots.txt`),
+    tryFetch(`${origin}/llms.txt`),
+    safeFetchText(rawUrl, fetchFn, opts),
+  ]);
+  if (!pageRes.ok) throw new Error(`Target returned HTTP ${pageRes.status}`);
+
+  const robotsPresent = Boolean(robotsRes && robotsRes.ok);
+  const aiCrawlers = robotsPresent ? parseAiCrawlerRules(robotsRes.text) : parseAiCrawlerRules("");
+  const blockedAiBots = Object.entries(aiCrawlers)
+    .filter(([, v]) => v.startsWith("DISALLOWED"))
+    .map(([k]) => k);
+  const llmsPresent = Boolean(llmsRes && llmsRes.ok && llmsRes.text.trim().length > 0);
+  const meta = extractHtmlMetadata(pageRes.text, pageRes.finalUrl);
+  const entities = flattenJsonLdEntities(meta.json_ld_blocks);
+  const schemaTypes = [...new Set(entities.flatMap((e) => e.types))];
+
+  let score = 0;
+  const fixes = [];
+  if (robotsPresent) score += 10;
+  else fixes.push("Add /robots.txt explicitly documenting AI crawler access.");
+  if (blockedAiBots.length === 0) score += 25;
+  else fixes.push(`Unblock key answer-engine bots in robots.txt if citation visibility is desired: ${blockedAiBots.join(", ")}.`);
+  if (llmsPresent) score += 20;
+  else fixes.push("Publish /llms.txt summarizing canonical docs and endpoints.");
+  if (meta.canonical) score += 10;
+  else fixes.push("Declare <link rel=\"canonical\"> for single-URL citation attribution.");
+  if (entities.length > 0) score += 20;
+  else fixes.push("Embed Schema.org JSON-LD (<script type=\"application/ld+json\">).");
+  if (meta.open_graph["og:title"] && (meta.open_graph["og:description"] || meta.description)) score += 8;
+  else fixes.push("Add OpenGraph og:title and description tags.");
+  if (meta.title && meta.title.length >= 10) score += 7;
+  else fixes.push("Use a clear descriptive <title> (>=10 chars).");
+
+  const grade = score >= 85 ? "A" : score >= 70 ? "B" : score >= 50 ? "C" : "D";
+  return {
+    origin,
+    url: pageRes.finalUrl,
+    aeo_score: Math.min(100, score),
+    grade,
+    robots_txt_present: robotsPresent,
+    llms_txt_present: llmsPresent,
+    llms_txt_bytes: llmsPresent ? llmsRes.text.length : 0,
+    ai_crawlers: aiCrawlers,
+    blocked_ai_bots: blockedAiBots,
+    canonical: meta.canonical,
+    title: meta.title,
+    json_ld_count: meta.json_ld_blocks.length,
+    schema_types: schemaTypes,
+    top_fixes: fixes,
+    latency_ms: Date.now() - start,
+  };
+}
+
 function buildBazaarExtension(meta) {
   const queryProps = {};
   for (const [key, doc] of Object.entries(meta.paramDocs || {})) {
@@ -1102,6 +1254,7 @@ function buildOpenApiSpec(origin) {
       "/v1/web/feed-digest": makePaidGetOp("extractWebFeed", BAZAAR_META.feedDigest),
       "/v1/web/sitemap-map": makePaidGetOp("mapSiteSitemap", BAZAAR_META.sitemapMap),
       "/v1/web/schema-extract": makePaidGetOp("extractStructuredSchema", BAZAAR_META.schemaExtract),
+      "/v1/web/aeo-quick-check": makePaidGetOp("checkAeoVisibility", BAZAAR_META.aeoQuickCheck),
     },
   };
 }
@@ -1169,6 +1322,12 @@ function buildAgentCard(origin) {
         description: BAZAAR_META.schemaExtract.description,
         tags: ["schema.org", "json-ld", "geo", "tables", "x402"],
       },
+      {
+        id: "check-aeo-visibility",
+        name: "Ultra-Fast AEO & AI-Crawler Visibility Check",
+        description: BAZAAR_META.aeoQuickCheck.description,
+        tags: ["aeo", "robots.txt", "llms.txt", "ai-crawlers", "x402"],
+      },
     ],
   };
 }
@@ -1223,6 +1382,7 @@ async function handleMcpPost(request, env, facilitatorUrl, fetchFn) {
       extract_web_feed: BAZAAR_META.feedDigest,
       map_site_sitemap: BAZAAR_META.sitemapMap,
       extract_structured_schema: BAZAAR_META.schemaExtract,
+      check_aeo_visibility: BAZAAR_META.aeoQuickCheck,
     };
     const meta = metaMap[toolName];
     if (!meta) {
@@ -1258,7 +1418,9 @@ async function handleMcpPost(request, env, facilitatorUrl, fetchFn) {
           ? await runFeedDigest(args.url, args.limit, fetchFn, opts)
           : toolName === "map_site_sitemap"
             ? await runSitemapMap(args.url, args.limit, fetchFn, opts)
-            : await runSchemaExtract(args.url, fetchFn, opts);
+            : toolName === "check_aeo_visibility"
+              ? await runAeoQuickCheck(args.url, fetchFn, opts)
+              : await runSchemaExtract(args.url, fetchFn, opts);
       const paymentResponseMeta = { success: true, network: BASE_NETWORK, settlement: settlement.detail };
       return jsonResponse(
         {
@@ -1310,6 +1472,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
       "",
       `- Remote MCP (Streamable HTTP): ${url.origin}/mcp`,
       `- Free Site Metadata & Feed/Sitemap Ping: ${url.origin}/v1/web/meta-ping?url=https://modelcontextprotocol.io`,
+      `- Paid Ultra-Fast AEO & AI-Crawler Check ($0.003 USDC): ${url.origin}/v1/web/aeo-quick-check?url=https://modelcontextprotocol.io`,
       `- Paid RSS/Atom/JSON Feed Digest ($0.010 USDC): ${url.origin}/v1/web/feed-digest?url=https://blog.cloudflare.com/rss/`,
       `- Paid XML Sitemap & Freshness Map ($0.012 USDC): ${url.origin}/v1/web/sitemap-map?url=https://modelcontextprotocol.io`,
       `- Paid JSON-LD / Schema.org & GEO Audit ($0.015 USDC): ${url.origin}/v1/web/schema-extract?url=https://modelcontextprotocol.io`,
@@ -1326,6 +1489,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
     return jsonResponse({
       version: 1,
       resources: [
+        `${url.origin}/v1/web/aeo-quick-check`,
         `${url.origin}/v1/web/feed-digest`,
         `${url.origin}/v1/web/sitemap-map`,
         `${url.origin}/v1/web/schema-extract`,
@@ -1370,6 +1534,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
       bazaarDiscoverable: true,
       endpoints: [
         { method: "GET", path: "/v1/web/meta-ping", query: { url: "https://..." }, price_usdc: "0", description: "Free OpenGraph, JSON-LD count, and feed/sitemap discovery ping." },
+        { method: "GET", path: "/v1/web/aeo-quick-check", query: { url: "https://..." }, price_usdc: BAZAAR_META.aeoQuickCheck.priceUsd, description: BAZAAR_META.aeoQuickCheck.description },
         { method: "GET", path: "/v1/web/feed-digest", query: { url: "https://...", limit: "10" }, price_usdc: BAZAAR_META.feedDigest.priceUsd, description: BAZAAR_META.feedDigest.description },
         { method: "GET", path: "/v1/web/sitemap-map", query: { url: "https://...", limit: "40" }, price_usdc: BAZAAR_META.sitemapMap.priceUsd, description: BAZAAR_META.sitemapMap.description },
         { method: "GET", path: "/v1/web/schema-extract", query: { url: "https://..." }, price_usdc: BAZAAR_META.schemaExtract.priceUsd, description: BAZAAR_META.schemaExtract.description },
@@ -1399,6 +1564,10 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
   }
 
   const paidRoutes = {
+    "/v1/web/aeo-quick-check": {
+      meta: BAZAAR_META.aeoQuickCheck,
+      execute: (u) => runAeoQuickCheck(u, fetchFn, opts),
+    },
     "/v1/web/feed-digest": {
       meta: BAZAAR_META.feedDigest,
       execute: (u, sp) => runFeedDigest(u, sp.get("limit"), fetchFn, opts),
